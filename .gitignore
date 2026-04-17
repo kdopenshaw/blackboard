@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+Package.resolved
+blackboard.app/
+*.xcodeproj
+.DS_Store
