@@ -74,19 +74,28 @@ final class TabStore: ObservableObject {
            !meta.tabs.isEmpty {
             tabs = meta.tabs
             activeID = meta.tabs.contains { $0.id == meta.activeID } ? meta.activeID : meta.tabs[0].id
+            pruneEmptyFiles()
             return
         }
 
         let first = Tab(id: UUID(), name: "tab 1")
-        let firstURL = Self.fileURL(for: first.id)
-        if let legacy = try? String(contentsOf: Self.legacyFileURL, encoding: .utf8) {
-            try? legacy.write(to: firstURL, atomically: true, encoding: .utf8)
-        } else {
-            try? "".write(to: firstURL, atomically: true, encoding: .utf8)
+        if let legacy = try? String(contentsOf: Self.legacyFileURL, encoding: .utf8), !legacy.isEmpty {
+            try? legacy.write(to: Self.fileURL(for: first.id), atomically: true, encoding: .utf8)
         }
         tabs = [first]
         activeID = first.id
         persist()
+    }
+
+    private func pruneEmptyFiles() {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: Self.baseDir,
+                                                        includingPropertiesForKeys: [.fileSizeKey],
+                                                        options: [.skipsHiddenFiles]) else { return }
+        for url in entries where url.pathExtension == "txt" {
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if size == 0 { try? fm.removeItem(at: url) }
+        }
     }
 
     private func persist() {
@@ -98,7 +107,6 @@ final class TabStore: ObservableObject {
 
     func newTab() {
         let tab = Tab(id: UUID(), name: "tab \(tabs.count + 1)")
-        try? "".write(to: Self.fileURL(for: tab.id), atomically: true, encoding: .utf8)
         tabs.append(tab)
         activeID = tab.id
         persist()
@@ -111,7 +119,6 @@ final class TabStore: ObservableObject {
 
         if tabs.isEmpty {
             let tab = Tab(id: UUID(), name: "tab 1")
-            try? "".write(to: Self.fileURL(for: tab.id), atomically: true, encoding: .utf8)
             tabs = [tab]
             activeID = tab.id
         } else {
@@ -254,7 +261,11 @@ private struct NativeTextView: NSViewRepresentable {
 
         func saveContent(from tv: NSTextView) {
             guard let url = fileURL() else { return }
-            try? tv.string.write(to: url, atomically: true, encoding: .utf8)
+            if tv.string.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else {
+                try? tv.string.write(to: url, atomically: true, encoding: .utf8)
+            }
         }
 
         func installCtrlSMonitor() {
