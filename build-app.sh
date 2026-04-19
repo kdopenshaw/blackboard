@@ -37,4 +37,4 @@ codesign --force --deep --sign - "$APP"
 
 echo "✓ Built $APP"
 echo "  Run: open $APP"
-echo "  Toggle: tap the 🌐/fn key"
+echo "  Toggle: press F1"

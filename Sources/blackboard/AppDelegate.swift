@@ -1,21 +1,21 @@
 import Cocoa
+import Combine
 import SwiftUI
 import IOKit.hid
+import Carbon.HIToolbox
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var window: NSWindow!
     private var statusItem: NSStatusItem!
 
-    private var fnPressedAt: Date?
-    private var fnHadCompanion = false
-    private let fnTapMaxDuration: TimeInterval = 0.4
+    private var hotKeyRef: EventHotKeyRef?
+    private var tabsCancellable: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        requestInputMonitoring()
         buildMainMenu()
         buildWindow()
         buildStatusBar()
-        installFnMonitors()
+        registerGlobalHotKey()
         registerServices()
         toggleWindow()
     }
@@ -46,6 +46,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit blackboard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
+
+        // File menu
+        let fileMenuItem = NSMenuItem()
+        mainMenu.addItem(fileMenuItem)
+        let fileMenu = NSMenu(title: "File")
+        let newTabItem = fileMenu.addItem(withTitle: "New Tab", action: #selector(newTab), keyEquivalent: "t")
+        newTabItem.target = self
+        let closeTabItem = fileMenu.addItem(withTitle: "Close Tab", action: #selector(closeTab), keyEquivalent: "w")
+        closeTabItem.target = self
+        fileMenuItem.submenu = fileMenu
 
         // Edit menu
         let editMenuItem = NSMenuItem()
@@ -99,15 +109,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowMenu.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         windowMenu.addItem(.separator())
-        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        for i in 1...9 {
+            let item = windowMenu.addItem(withTitle: "Show Tab \(i)", action: #selector(selectTabByIndex(_:)), keyEquivalent: "\(i)")
+            item.target = self
+            item.tag = i
+        }
         windowMenuItem.submenu = windowMenu
 
         NSApp.mainMenu = mainMenu
         NSApp.windowsMenu = windowMenu
-    }
-
-    private func requestInputMonitoring() {
-        _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
     }
 
     private func buildWindow() {
@@ -150,12 +160,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         blur.addSubview(tint)
         blur.addSubview(hosting)
         window.contentView = blur
+
+        installTitlebarTabs()
+    }
+
+    private func installTitlebarTabs() {
+        let host = NSHostingView(rootView: TitlebarTabBar())
+
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.view = host
+        accessory.layoutAttribute = .right
+        window.addTitlebarAccessoryViewController(accessory)
+
+        let resize = { [weak host] in
+            guard let host else { return }
+            host.layoutSubtreeIfNeeded()
+            host.frame.size = host.fittingSize
+        }
+        resize()
+        tabsCancellable = TabStore.shared.$tabs
+            .sink { _ in DispatchQueue.main.async { resize() } }
     }
 
     private func buildStatusBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "▓"
-        statusItem.button?.toolTip = "blackboard — tap 🌐/fn to toggle"
+        statusItem.button?.toolTip = "blackboard — press F1 to toggle"
         let menu = NSMenu()
         menu.addItem(withTitle: "Toggle", action: #selector(toggleFromMenu), keyEquivalent: "").target = self
         menu.addItem(.separator())
@@ -164,6 +194,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleFromMenu() { toggleWindow() }
+
+    @objc private func newTab() { TabStore.shared.newTab() }
+
+    @objc private func closeTab() {
+        let store = TabStore.shared
+        let url = TabStore.fileURL(for: store.activeID)
+        let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        if !content.isEmpty {
+            let alert = NSAlert()
+            alert.messageText = "Close this tab?"
+            alert.informativeText = "The tab's content will be deleted."
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Close Tab")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        store.closeActiveTab()
+    }
+
+    @objc private func selectTabByIndex(_ sender: NSMenuItem) {
+        TabStore.shared.selectTab(at: sender.tag - 1)
+    }
 
     func toggleWindow() {
         if window.isVisible {
@@ -174,40 +226,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func installFnMonitors() {
-        let flagsHandler: (NSEvent) -> Void = { [weak self] event in
-            self?.handleFlagsChanged(event)
-        }
-        let keyHandler: (NSEvent) -> Void = { [weak self] _ in
-            if self?.fnPressedAt != nil { self?.fnHadCompanion = true }
-        }
+    private func registerGlobalHotKey() {
+        var eventSpec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, eventRef, userData -> OSStatus in
+                guard let userData, let eventRef else { return noErr }
+                let delegate = Unmanaged<AppDelegate>.fromOpaque(userData).takeUnretainedValue()
+                var hkID = EventHotKeyID()
+                GetEventParameter(
+                    eventRef,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hkID
+                )
+                DispatchQueue.main.async { delegate.toggleWindow() }
+                return noErr
+            },
+            1,
+            &eventSpec,
+            Unmanaged.passUnretained(self).toOpaque(),
+            nil
+        )
 
-        NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { flagsHandler($0) }
-        NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { keyHandler($0) }
-
-        NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
-            flagsHandler(event); return event
-        }
-        NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { event in
-            keyHandler(event); return event
-        }
-    }
-
-    private func handleFlagsChanged(_ event: NSEvent) {
-        let isFn = event.modifierFlags.contains(.function)
-        let wasFn = fnPressedAt != nil
-
-        if isFn && !wasFn {
-            fnPressedAt = Date()
-            fnHadCompanion = false
-        } else if !isFn && wasFn {
-            let duration = Date().timeIntervalSince(fnPressedAt ?? Date())
-            let companion = fnHadCompanion
-            fnPressedAt = nil
-            fnHadCompanion = false
-            if !companion && duration < fnTapMaxDuration {
-                DispatchQueue.main.async { [weak self] in self?.toggleWindow() }
-            }
-        }
+        let hotKeyID = EventHotKeyID(signature: OSType(0x424B4244), id: 1) // 'BKBD'
+        RegisterEventHotKey(
+            UInt32(kVK_F1),
+            0,
+            hotKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRef
+        )
     }
 }

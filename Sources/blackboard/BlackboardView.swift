@@ -2,16 +2,164 @@ import SwiftUI
 import AppKit
 
 struct BlackboardView: View {
+    @ObservedObject private var store = TabStore.shared
+
     var body: some View {
-        NativeTextView()
+        NativeTextView(tabID: store.activeID)
             .background(Color.clear)
     }
 }
 
-private struct NativeTextView: NSViewRepresentable {
-    static let fileURL: URL = FileManager.default
-        .homeDirectoryForCurrentUser
+struct TitlebarTabBar: View {
+    @ObservedObject var store: TabStore = .shared
+
+    var body: some View {
+        if store.tabs.count > 1 {
+            HStack(spacing: 5) {
+                ForEach(store.tabs) { tab in
+                    TabIcon(isActive: tab.id == store.activeID)
+                        .contentShape(Rectangle())
+                        .onTapGesture { store.selectTab(id: tab.id) }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+        }
+    }
+}
+
+// MARK: - Tab store
+
+final class TabStore: ObservableObject {
+    struct Tab: Codable, Identifiable, Equatable {
+        let id: UUID
+        var name: String
+    }
+
+    private struct Metadata: Codable {
+        var tabs: [Tab]
+        var activeID: UUID
+    }
+
+    static let shared = TabStore()
+
+    static let baseDir: URL = {
+        // Resolved at build time: <repo>/Sources/blackboard/BlackboardView.swift → <repo>/data
+        let source = URL(fileURLWithPath: #filePath)
+        let repoRoot = source
+            .deletingLastPathComponent()   // blackboard/
+            .deletingLastPathComponent()   // Sources/
+            .deletingLastPathComponent()   // <repo>
+        let url = repoRoot.appendingPathComponent("data", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }()
+
+    private static let metadataURL: URL = baseDir.appendingPathComponent("tabs.json")
+    private static let legacyFileURL: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("blackboard.txt")
+
+    @Published private(set) var tabs: [Tab] = []
+    @Published private(set) var activeID: UUID = UUID()
+
+    private init() { load() }
+
+    static func fileURL(for id: UUID) -> URL {
+        baseDir.appendingPathComponent("\(id.uuidString).txt")
+    }
+
+    private func load() {
+        if let data = try? Data(contentsOf: Self.metadataURL),
+           let meta = try? JSONDecoder().decode(Metadata.self, from: data),
+           !meta.tabs.isEmpty {
+            tabs = meta.tabs
+            activeID = meta.tabs.contains { $0.id == meta.activeID } ? meta.activeID : meta.tabs[0].id
+            return
+        }
+
+        let first = Tab(id: UUID(), name: "tab 1")
+        let firstURL = Self.fileURL(for: first.id)
+        if let legacy = try? String(contentsOf: Self.legacyFileURL, encoding: .utf8) {
+            try? legacy.write(to: firstURL, atomically: true, encoding: .utf8)
+        } else {
+            try? "".write(to: firstURL, atomically: true, encoding: .utf8)
+        }
+        tabs = [first]
+        activeID = first.id
+        persist()
+    }
+
+    private func persist() {
+        let meta = Metadata(tabs: tabs, activeID: activeID)
+        if let data = try? JSONEncoder().encode(meta) {
+            try? data.write(to: Self.metadataURL)
+        }
+    }
+
+    func newTab() {
+        let tab = Tab(id: UUID(), name: "tab \(tabs.count + 1)")
+        try? "".write(to: Self.fileURL(for: tab.id), atomically: true, encoding: .utf8)
+        tabs.append(tab)
+        activeID = tab.id
+        persist()
+    }
+
+    func closeActiveTab() {
+        guard let idx = tabs.firstIndex(where: { $0.id == activeID }) else { return }
+        let removed = tabs.remove(at: idx)
+        try? FileManager.default.removeItem(at: Self.fileURL(for: removed.id))
+
+        if tabs.isEmpty {
+            let tab = Tab(id: UUID(), name: "tab 1")
+            try? "".write(to: Self.fileURL(for: tab.id), atomically: true, encoding: .utf8)
+            tabs = [tab]
+            activeID = tab.id
+        } else {
+            activeID = tabs[min(idx, tabs.count - 1)].id
+        }
+        persist()
+    }
+
+    func selectTab(id: UUID) {
+        guard tabs.contains(where: { $0.id == id }), id != activeID else { return }
+        activeID = id
+        persist()
+    }
+
+    func selectTab(at index: Int) {
+        guard tabs.indices.contains(index) else { return }
+        selectTab(id: tabs[index].id)
+    }
+}
+
+// MARK: - Tab icon
+
+private struct TabIcon: View {
+    let isActive: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+        Group {
+            if isActive {
+                shape.fill(Color.white.opacity(0.28))
+            } else {
+                shape.stroke(Color.white.opacity(0.22), lineWidth: 1)
+            }
+        }
+        .frame(width: 14, height: 11)
+    }
+}
+
+// MARK: - Text view
+
+private let textColor = NSColor(white: 0.9, alpha: 1.0)
+private let dimTextColor = NSColor(white: 0.62, alpha: 1.0)
+private let codeTextColor = NSColor(white: 0.75, alpha: 1.0)
+private let defaultFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+private let monoFont = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+
+private struct NativeTextView: NSViewRepresentable {
+    let tabID: UUID
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -43,38 +191,369 @@ private struct NativeTextView: NSViewRepresentable {
         textView.backgroundColor = .clear
         textView.textContainerInset = NSSize(width: 16, height: 16)
 
-        let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-        let textColor = NSColor(white: 0.9, alpha: 1.0)
-        textView.font = font
+        textView.font = defaultFont
         textView.textColor = textColor
         textView.insertionPointColor = textColor
-        textView.typingAttributes = [.font: font, .foregroundColor: textColor]
+        textView.typingAttributes = [.font: defaultFont, .foregroundColor: textColor]
         textView.selectedTextAttributes = [
             .backgroundColor: NSColor.white.withAlphaComponent(0.25),
             .foregroundColor: textColor
         ]
 
-        if let existing = try? String(contentsOf: Self.fileURL, encoding: .utf8) {
-            textView.string = existing
-        } else {
-            try? "".write(to: Self.fileURL, atomically: true, encoding: .utf8)
-        }
+        let layoutDelegate = HiddenGlyphLayoutDelegate()
+        textView.layoutManager?.delegate = layoutDelegate
+        context.coordinator.layoutDelegate = layoutDelegate
+        context.coordinator.textView = textView
+        context.coordinator.currentTabID = tabID
 
-        if let storage = textView.textStorage {
-            let range = NSRange(location: 0, length: storage.length)
-            storage.addAttribute(.foregroundColor, value: textColor, range: range)
-            storage.addAttribute(.font, value: font, range: range)
-        }
+        context.coordinator.loadContent(into: textView)
+        context.coordinator.installCtrlSMonitor()
 
         return scroll
     }
 
-    func updateNSView(_ nsView: NSScrollView, context: Context) {}
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        guard let tv = nsView.documentView as? NSTextView else { return }
+        if context.coordinator.currentTabID != tabID {
+            context.coordinator.saveContent(from: tv)
+            context.coordinator.currentTabID = tabID
+            context.coordinator.loadContent(into: tv)
+        }
+    }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
-        func textDidChange(_ notification: Notification) {
-            guard let tv = notification.object as? NSTextView else { return }
-            try? tv.string.write(to: NativeTextView.fileURL, atomically: true, encoding: .utf8)
+        weak var textView: NSTextView?
+        var layoutDelegate: HiddenGlyphLayoutDelegate?
+        var currentTabID: UUID?
+        private var monitor: Any?
+        private var isApplyingAttributes = false
+
+        deinit {
+            if let m = monitor { NSEvent.removeMonitor(m) }
         }
+
+        private func fileURL() -> URL? {
+            guard let id = currentTabID else { return nil }
+            return TabStore.fileURL(for: id)
+        }
+
+        func loadContent(into tv: NSTextView) {
+            guard let url = fileURL() else { return }
+            isApplyingAttributes = true
+            let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            tv.string = content
+            if let storage = tv.textStorage {
+                let range = NSRange(location: 0, length: storage.length)
+                storage.addAttribute(.foregroundColor, value: textColor, range: range)
+                storage.addAttribute(.font, value: defaultFont, range: range)
+            }
+            tv.undoManager?.removeAllActions()
+            applyInlineFormatting(tv)
+            isApplyingAttributes = false
+        }
+
+        func saveContent(from tv: NSTextView) {
+            guard let url = fileURL() else { return }
+            try? tv.string.write(to: url, atomically: true, encoding: .utf8)
+        }
+
+        func installCtrlSMonitor() {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                if flags == .control,
+                   event.charactersIgnoringModifiers?.lowercased() == "s",
+                   let tv = event.window?.firstResponder as? NSTextView {
+                    self?.toggleStrikethrough(on: tv)
+                    return nil
+                }
+                return event
+            }
+        }
+
+        // MARK: - NSTextViewDelegate
+
+        func textDidChange(_ notification: Notification) {
+            guard !isApplyingAttributes, let tv = notification.object as? NSTextView else { return }
+            saveContent(from: tv)
+            isApplyingAttributes = true
+            applyInlineFormatting(tv)
+            isApplyingAttributes = false
+        }
+
+        func textView(_ textView: NSTextView,
+                      shouldChangeTextIn range: NSRange,
+                      replacementString: String?) -> Bool {
+            guard let str = replacementString, str == " ", range.length == 0 else { return true }
+            let s = textView.string as NSString
+            guard range.location > 0 else { return true }
+            let prevChar = s.substring(with: NSRange(location: range.location - 1, length: 1))
+            guard prevChar == "*" else { return true }
+
+            let lineStart = s.lineRange(for: NSRange(location: range.location, length: 0)).location
+            let beforeStar = s.substring(with: NSRange(location: lineStart,
+                                                       length: (range.location - 1) - lineStart))
+            guard beforeStar.allSatisfy({ $0 == " " || $0 == "\t" }) else { return true }
+
+            let replaceRange = NSRange(location: range.location - 1, length: 1)
+            textView.insertText("• ", replacementRange: replaceRange)
+            return false
+        }
+
+        func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            switch commandSelector {
+            case #selector(NSText.insertNewline(_:)):
+                return handleBulletNewline(textView)
+            case #selector(NSResponder.insertTab(_:)):
+                return handleIndent(textView)
+            case #selector(NSResponder.insertBacktab(_:)):
+                return handleOutdent(textView)
+            default:
+                return false
+            }
+        }
+
+        // MARK: - Bullets / numbering
+
+        private func handleBulletNewline(_ tv: NSTextView) -> Bool {
+            let sel = tv.selectedRange()
+            let s = tv.string as NSString
+            let lineStart = s.lineRange(for: NSRange(location: sel.location, length: 0)).location
+
+            var indentEnd = lineStart
+            while indentEnd < s.length {
+                let c = s.character(at: indentEnd)
+                if c == 0x09 || c == 0x20 { indentEnd += 1 } else { break }
+            }
+            let indent = s.substring(with: NSRange(location: lineStart,
+                                                   length: indentEnd - lineStart))
+
+            var markerLen = 0
+            var nextContinuation = ""
+
+            if indentEnd + 2 <= sel.location {
+                let first2 = s.substring(with: NSRange(location: indentEnd, length: 2))
+                if first2 == "• " {
+                    markerLen = 2
+                    nextContinuation = "\n\(indent)• "
+                }
+            }
+
+            if markerLen == 0 {
+                var i = indentEnd
+                while i < sel.location, isAsciiDigit(s.character(at: i)) { i += 1 }
+                let digitCount = i - indentEnd
+                if digitCount > 0, i + 2 <= sel.location,
+                   s.substring(with: NSRange(location: i, length: 2)) == ". ",
+                   let n = Int(s.substring(with: NSRange(location: indentEnd, length: digitCount))) {
+                    markerLen = digitCount + 2
+                    nextContinuation = "\n\(indent)\(n + 1). "
+                }
+            }
+
+            guard markerLen > 0 else { return false }
+
+            let markerEnd = indentEnd + markerLen
+            let contentRange = NSRange(location: markerEnd, length: sel.location - markerEnd)
+            let content = s.substring(with: contentRange).trimmingCharacters(in: .whitespaces)
+            if content.isEmpty {
+                let stripRange = NSRange(location: lineStart, length: sel.location - lineStart)
+                tv.insertText("", replacementRange: stripRange)
+            } else {
+                tv.insertText(nextContinuation, replacementRange: sel)
+            }
+            return true
+        }
+
+        private func handleIndent(_ tv: NSTextView) -> Bool {
+            let sel = tv.selectedRange()
+            let s = tv.string as NSString
+            let lineStart = s.lineRange(for: NSRange(location: sel.location, length: 0)).location
+            guard isListLine(s, lineStart: lineStart) else { return false }
+            tv.insertText("\t", replacementRange: NSRange(location: lineStart, length: 0))
+            return true
+        }
+
+        private func handleOutdent(_ tv: NSTextView) -> Bool {
+            let sel = tv.selectedRange()
+            let s = tv.string as NSString
+            let lineStart = s.lineRange(for: NSRange(location: sel.location, length: 0)).location
+            guard lineStart < s.length else { return false }
+            let first = s.character(at: lineStart)
+            if first == 0x09 {
+                tv.insertText("", replacementRange: NSRange(location: lineStart, length: 1))
+                return true
+            }
+            return false
+        }
+
+        private func isListLine(_ s: NSString, lineStart: Int) -> Bool {
+            var i = lineStart
+            while i < s.length {
+                let c = s.character(at: i)
+                if c == 0x09 || c == 0x20 { i += 1 } else { break }
+            }
+            guard i + 2 <= s.length else { return false }
+            if s.substring(with: NSRange(location: i, length: 2)) == "• " { return true }
+            var j = i
+            while j < s.length, isAsciiDigit(s.character(at: j)) { j += 1 }
+            if j > i, j + 2 <= s.length,
+               s.substring(with: NSRange(location: j, length: 2)) == ". " {
+                return true
+            }
+            return false
+        }
+
+        private func isAsciiDigit(_ c: unichar) -> Bool { c >= 0x30 && c <= 0x39 }
+
+        // MARK: - Strikethrough toggle
+
+        fileprivate func toggleStrikethrough(on tv: NSTextView) {
+            let range = tv.selectedRange()
+            let s = tv.string as NSString
+
+            if range.length == 0 {
+                tv.insertText("~~~~", replacementRange: range)
+                tv.setSelectedRange(NSRange(location: range.location + 2, length: 0))
+                return
+            }
+
+            let selected = s.substring(with: range)
+            if selected.hasPrefix("~~"), selected.hasSuffix("~~"), selected.count >= 4 {
+                let inner = String(selected.dropFirst(2).dropLast(2))
+                tv.insertText(inner, replacementRange: range)
+                tv.setSelectedRange(NSRange(location: range.location, length: (inner as NSString).length))
+            } else {
+                let wrapped = "~~\(selected)~~"
+                tv.insertText(wrapped, replacementRange: range)
+                tv.setSelectedRange(NSRange(location: range.location, length: (wrapped as NSString).length))
+            }
+        }
+
+        // MARK: - Inline formatting (strike + code + hidden markers)
+
+        fileprivate func applyInlineFormatting(_ tv: NSTextView) {
+            guard let storage = tv.textStorage, let lm = tv.layoutManager else { return }
+            let full = NSRange(location: 0, length: storage.length)
+            storage.beginEditing()
+            storage.addAttribute(.foregroundColor, value: textColor, range: full)
+            storage.addAttribute(.font, value: defaultFont, range: full)
+            storage.removeAttribute(.strikethroughStyle, range: full)
+
+            let ns = storage.string as NSString
+            let len = ns.length
+
+            var codeRanges: [NSRange] = []
+            var strikeRanges: [NSRange] = []
+            var hiddenRanges: [NSRange] = []
+
+            var tripleStart = -1
+            var singleStart = -1
+            var strikeStart = -1
+            var i = 0
+
+            while i < len {
+                let c = ns.character(at: i)
+
+                if tripleStart >= 0 {
+                    if c == 0x60, i + 2 < len,
+                       ns.character(at: i + 1) == 0x60, ns.character(at: i + 2) == 0x60 {
+                        codeRanges.append(NSRange(location: tripleStart, length: (i + 3) - tripleStart))
+                        hiddenRanges.append(NSRange(location: tripleStart, length: 3))
+                        hiddenRanges.append(NSRange(location: i, length: 3))
+                        tripleStart = -1
+                        i += 3
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+
+                if c == 0x60, i + 2 < len,
+                   ns.character(at: i + 1) == 0x60, ns.character(at: i + 2) == 0x60,
+                   singleStart < 0, strikeStart < 0 {
+                    tripleStart = i
+                    i += 3
+                    continue
+                }
+
+                if singleStart >= 0 {
+                    if c == 0x60 {
+                        codeRanges.append(NSRange(location: singleStart, length: (i + 1) - singleStart))
+                        hiddenRanges.append(NSRange(location: singleStart, length: 1))
+                        hiddenRanges.append(NSRange(location: i, length: 1))
+                        singleStart = -1
+                        i += 1
+                        continue
+                    }
+                    if c == 0x0A { singleStart = -1 }
+                    i += 1
+                    continue
+                }
+
+                if c == 0x60, strikeStart < 0 {
+                    singleStart = i
+                    i += 1
+                    continue
+                }
+
+                if c == 0x7E, i + 1 < len, ns.character(at: i + 1) == 0x7E {
+                    if strikeStart >= 0 {
+                        strikeRanges.append(NSRange(location: strikeStart, length: (i + 2) - strikeStart))
+                        hiddenRanges.append(NSRange(location: strikeStart, length: 2))
+                        hiddenRanges.append(NSRange(location: i, length: 2))
+                        strikeStart = -1
+                    } else {
+                        strikeStart = i
+                    }
+                    i += 2
+                    continue
+                }
+
+                i += 1
+            }
+
+            for r in codeRanges {
+                storage.addAttribute(.font, value: monoFont, range: r)
+                storage.addAttribute(.foregroundColor, value: codeTextColor, range: r)
+            }
+            for r in strikeRanges {
+                storage.addAttribute(.strikethroughStyle,
+                                     value: NSUnderlineStyle.single.rawValue,
+                                     range: r)
+                storage.addAttribute(.foregroundColor, value: dimTextColor, range: r)
+            }
+
+            storage.endEditing()
+
+            layoutDelegate?.hiddenRanges = hiddenRanges
+            lm.invalidateGlyphs(forCharacterRange: full, changeInLength: 0, actualCharacterRange: nil)
+            if let tc = tv.textContainer { lm.ensureLayout(for: tc) }
+        }
+    }
+}
+
+final class HiddenGlyphLayoutDelegate: NSObject, NSLayoutManagerDelegate {
+    var hiddenRanges: [NSRange] = []
+
+    func layoutManager(_ layoutManager: NSLayoutManager,
+                       shouldGenerateGlyphs glyphs: UnsafePointer<CGGlyph>,
+                       properties props: UnsafePointer<NSLayoutManager.GlyphProperty>,
+                       characterIndexes charIndexes: UnsafePointer<Int>,
+                       font aFont: NSFont,
+                       forGlyphRange glyphRange: NSRange) -> Int {
+        var modified = [NSLayoutManager.GlyphProperty](repeating: .null, count: glyphRange.length)
+        for i in 0..<glyphRange.length {
+            let charIdx = charIndexes[i]
+            let hidden = hiddenRanges.contains { NSLocationInRange(charIdx, $0) }
+            modified[i] = hidden ? .null : props[i]
+        }
+        modified.withUnsafeBufferPointer { buf in
+            layoutManager.setGlyphs(glyphs,
+                                    properties: buf.baseAddress!,
+                                    characterIndexes: charIndexes,
+                                    font: aFont,
+                                    forGlyphRange: glyphRange)
+        }
+        return glyphRange.length
     }
 }
