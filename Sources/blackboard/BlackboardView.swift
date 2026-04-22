@@ -302,7 +302,7 @@ struct NativeTextView: NSViewRepresentable {
                     return nil
                 }
                 if flags == [.command, .shift] {
-                    if key == "7" {
+                    if event.keyCode == 26 { // kVK_ANSI_7
                         self.insertOrRemoveLineMarker("• ", on: tv)
                         return nil
                     }
