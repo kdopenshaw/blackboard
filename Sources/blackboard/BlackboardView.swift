@@ -165,7 +165,15 @@ private let codeTextColor = NSColor(white: 0.75, alpha: 1.0)
 private let defaultFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
 private let monoFont = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
 
-private struct NativeTextView: NSViewRepresentable {
+private let chalkColorKey = NSAttributedString.Key("chalkColor")
+private let chalkColors: [NSColor] = [
+    NSColor(white: 0.9, alpha: 1.0),
+    NSColor(red: 0.60, green: 0.78, blue: 0.95, alpha: 1.0),
+    NSColor(red: 0.95, green: 0.88, blue: 0.58, alpha: 1.0),
+    NSColor(red: 0.95, green: 0.65, blue: 0.70, alpha: 1.0),
+]
+
+struct NativeTextView: NSViewRepresentable {
     let tabID: UUID
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -184,12 +192,12 @@ private struct NativeTextView: NSViewRepresentable {
         textView.allowsUndo = true
         textView.isAutomaticQuoteSubstitutionEnabled = true
         textView.isAutomaticDashSubstitutionEnabled = true
-        textView.isAutomaticSpellingCorrectionEnabled = true
+        textView.isAutomaticSpellingCorrectionEnabled = false
         textView.isAutomaticTextReplacementEnabled = true
         textView.isAutomaticLinkDetectionEnabled = true
         textView.isAutomaticDataDetectionEnabled = true
-        textView.isContinuousSpellCheckingEnabled = true
-        textView.isGrammarCheckingEnabled = true
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
         textView.usesFindBar = true
         textView.isIncrementalSearchingEnabled = true
         textView.usesAdaptiveColorMappingForDarkAppearance = false
@@ -201,7 +209,7 @@ private struct NativeTextView: NSViewRepresentable {
         textView.font = defaultFont
         textView.textColor = textColor
         textView.insertionPointColor = textColor
-        textView.typingAttributes = [.font: defaultFont, .foregroundColor: textColor]
+        textView.typingAttributes = [.font: defaultFont, .foregroundColor: textColor, chalkColorKey: 0]
         textView.selectedTextAttributes = [
             .backgroundColor: NSColor.white.withAlphaComponent(0.25),
             .foregroundColor: textColor
@@ -214,7 +222,8 @@ private struct NativeTextView: NSViewRepresentable {
         context.coordinator.currentTabID = tabID
 
         context.coordinator.loadContent(into: textView)
-        context.coordinator.installCtrlSMonitor()
+        context.coordinator.installKeyMonitor()
+        context.coordinator.installClickMonitor()
 
         return scroll
     }
@@ -233,10 +242,13 @@ private struct NativeTextView: NSViewRepresentable {
         var layoutDelegate: HiddenGlyphLayoutDelegate?
         var currentTabID: UUID?
         private var monitor: Any?
+        private var clickMonitor: Any?
         private var isApplyingAttributes = false
+        private var activeChalkIndex = 0
 
         deinit {
             if let m = monitor { NSEvent.removeMonitor(m) }
+            if let m = clickMonitor { NSEvent.removeMonitor(m) }
         }
 
         private func fileURL() -> URL? {
@@ -253,6 +265,7 @@ private struct NativeTextView: NSViewRepresentable {
                 let range = NSRange(location: 0, length: storage.length)
                 storage.addAttribute(.foregroundColor, value: textColor, range: range)
                 storage.addAttribute(.font, value: defaultFont, range: range)
+                storage.addAttribute(chalkColorKey, value: 0, range: range)
             }
             tv.undoManager?.removeAllActions()
             applyInlineFormatting(tv)
@@ -268,15 +281,72 @@ private struct NativeTextView: NSViewRepresentable {
             }
         }
 
-        func installCtrlSMonitor() {
+        func installKeyMonitor() {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self = self else { return event }
                 let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
-                if flags == .control,
-                   event.charactersIgnoringModifiers?.lowercased() == "s",
-                   let tv = event.window?.firstResponder as? NSTextView {
-                    self?.toggleStrikethrough(on: tv)
+                let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                guard let tv = event.window?.firstResponder as? NSTextView else { return event }
+
+                if flags == .control, key == "s" {
+                    self.toggleStrikethrough(on: tv)
                     return nil
                 }
+                if flags == .control, let n = Int(key), (1...4).contains(n) {
+                    self.activeChalkIndex = n - 1
+                    var attrs = tv.typingAttributes
+                    attrs[.foregroundColor] = chalkColors[n - 1]
+                    attrs[chalkColorKey] = n - 1
+                    tv.typingAttributes = attrs
+                    tv.insertionPointColor = chalkColors[n - 1]
+                    return nil
+                }
+                if flags == [.command, .shift] {
+                    if key == "7" {
+                        self.insertOrRemoveLineMarker("• ", on: tv)
+                        return nil
+                    }
+                    if key == "l" {
+                        self.insertOrRemoveLineMarker("○ ", on: tv)
+                        return nil
+                    }
+                    if key == "u" {
+                        self.toggleCheckbox(on: tv)
+                        return nil
+                    }
+                }
+                return event
+            }
+        }
+
+        func installClickMonitor() {
+            clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                guard let self = self, let tv = self.textView else { return event }
+                guard event.clickCount == 1,
+                      event.modifierFlags.intersection([.shift, .command, .option, .control]).isEmpty,
+                      tv.window == event.window else { return event }
+
+                let viewPoint = tv.convert(event.locationInWindow, from: nil)
+                guard tv.bounds.contains(viewPoint) else { return event }
+
+                let containerPoint = NSPoint(x: viewPoint.x - tv.textContainerOrigin.x,
+                                             y: viewPoint.y - tv.textContainerOrigin.y)
+                guard let lm = tv.layoutManager, let tc = tv.textContainer else { return event }
+
+                let idx = lm.characterIndex(for: containerPoint, in: tc,
+                                            fractionOfDistanceBetweenInsertionPoints: nil)
+                let s = tv.string as NSString
+                guard idx < s.length else { return event }
+
+                let ch = s.substring(with: NSRange(location: idx, length: 1))
+                if ch == "○" || ch == "●" {
+                    let replacement = ch == "○" ? "●" : "○"
+                    let saved = tv.selectedRange()
+                    tv.insertText(replacement, replacementRange: NSRange(location: idx, length: 1))
+                    tv.setSelectedRange(saved)
+                    return nil
+                }
+
                 return event
             }
         }
@@ -296,18 +366,33 @@ private struct NativeTextView: NSViewRepresentable {
                       replacementString: String?) -> Bool {
             guard let str = replacementString, str == " ", range.length == 0 else { return true }
             let s = textView.string as NSString
-            guard range.location > 0 else { return true }
-            let prevChar = s.substring(with: NSRange(location: range.location - 1, length: 1))
-            guard prevChar == "*" else { return true }
+            let loc = range.location
+            guard loc > 0 else { return true }
+            let lineStart = s.lineRange(for: NSRange(location: loc, length: 0)).location
 
-            let lineStart = s.lineRange(for: NSRange(location: range.location, length: 0)).location
-            let beforeStar = s.substring(with: NSRange(location: lineStart,
-                                                       length: (range.location - 1) - lineStart))
-            guard beforeStar.allSatisfy({ $0 == " " || $0 == "\t" }) else { return true }
+            let prevChar = s.substring(with: NSRange(location: loc - 1, length: 1))
+            if prevChar == "*" || prevChar == "-" {
+                let before = s.substring(with: NSRange(location: lineStart,
+                                                       length: (loc - 1) - lineStart))
+                if before.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                    textView.insertText("• ", replacementRange: NSRange(location: loc - 1, length: 1))
+                    return false
+                }
+            }
 
-            let replaceRange = NSRange(location: range.location - 1, length: 1)
-            textView.insertText("• ", replacementRange: replaceRange)
-            return false
+            if loc >= 2 {
+                let prev2 = s.substring(with: NSRange(location: loc - 2, length: 2))
+                if prev2 == "[]" {
+                    let before = s.substring(with: NSRange(location: lineStart,
+                                                           length: (loc - 2) - lineStart))
+                    if before.allSatisfy({ $0 == " " || $0 == "\t" }) {
+                        textView.insertText("○ ", replacementRange: NSRange(location: loc - 2, length: 2))
+                        return false
+                    }
+                }
+            }
+
+            return true
         }
 
         func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -343,9 +428,12 @@ private struct NativeTextView: NSViewRepresentable {
 
             if indentEnd + 2 <= sel.location {
                 let first2 = s.substring(with: NSRange(location: indentEnd, length: 2))
-                if first2 == "• " {
+                if first2 == "• " || first2 == "- " || first2 == "* " {
                     markerLen = 2
                     nextContinuation = "\n\(indent)• "
+                } else if first2 == "○ " || first2 == "● " {
+                    markerLen = 2
+                    nextContinuation = "\n\(indent)○ "
                 }
             }
 
@@ -404,7 +492,8 @@ private struct NativeTextView: NSViewRepresentable {
                 if c == 0x09 || c == 0x20 { i += 1 } else { break }
             }
             guard i + 2 <= s.length else { return false }
-            if s.substring(with: NSRange(location: i, length: 2)) == "• " { return true }
+            let two = s.substring(with: NSRange(location: i, length: 2))
+            if two == "• " || two == "- " || two == "○ " || two == "● " { return true }
             var j = i
             while j < s.length, isAsciiDigit(s.character(at: j)) { j += 1 }
             if j > i, j + 2 <= s.length,
@@ -418,7 +507,7 @@ private struct NativeTextView: NSViewRepresentable {
 
         // MARK: - Strikethrough toggle
 
-        fileprivate func toggleStrikethrough(on tv: NSTextView) {
+        func toggleStrikethrough(on tv: NSTextView) {
             let range = tv.selectedRange()
             let s = tv.string as NSString
 
@@ -440,15 +529,77 @@ private struct NativeTextView: NSViewRepresentable {
             }
         }
 
+        func insertOrRemoveLineMarker(_ marker: String, on tv: NSTextView) {
+            let sel = tv.selectedRange()
+            let s = tv.string as NSString
+            let lineRange = s.lineRange(for: NSRange(location: sel.location, length: 0))
+
+            var contentIdx = lineRange.location
+            while contentIdx < NSMaxRange(lineRange) {
+                let c = s.character(at: contentIdx)
+                if c == 0x09 || c == 0x20 { contentIdx += 1 } else { break }
+            }
+            let indent = s.substring(with: NSRange(location: lineRange.location,
+                                                   length: contentIdx - lineRange.location))
+            let allMarkers = ["• ", "○ ", "● "]
+
+            for existing in allMarkers {
+                let existingLen = (existing as NSString).length
+                if contentIdx + existingLen <= NSMaxRange(lineRange),
+                   s.substring(with: NSRange(location: contentIdx, length: existingLen)) == existing {
+                    if existing == marker {
+                        tv.insertText("", replacementRange: NSRange(location: contentIdx, length: existingLen))
+                    } else {
+                        tv.insertText(marker, replacementRange: NSRange(location: contentIdx, length: existingLen))
+                    }
+                    return
+                }
+            }
+
+            tv.insertText("\(indent)\(marker)", replacementRange: NSRange(location: lineRange.location,
+                                                                          length: contentIdx - lineRange.location))
+        }
+
+        func toggleCheckbox(on tv: NSTextView) {
+            let sel = tv.selectedRange()
+            let s = tv.string as NSString
+            let lineRange = s.lineRange(for: NSRange(location: sel.location, length: 0))
+
+            var contentIdx = lineRange.location
+            while contentIdx < NSMaxRange(lineRange) {
+                let c = s.character(at: contentIdx)
+                if c == 0x09 || c == 0x20 { contentIdx += 1 } else { break }
+            }
+
+            if contentIdx < NSMaxRange(lineRange) {
+                let ch = s.substring(with: NSRange(location: contentIdx, length: 1))
+                if ch == "○" {
+                    tv.insertText("●", replacementRange: NSRange(location: contentIdx, length: 1))
+                    return
+                } else if ch == "●" {
+                    tv.insertText("○", replacementRange: NSRange(location: contentIdx, length: 1))
+                    return
+                }
+            }
+        }
+
         // MARK: - Inline formatting (strike + code + hidden markers)
 
         fileprivate func applyInlineFormatting(_ tv: NSTextView) {
             guard let storage = tv.textStorage, let lm = tv.layoutManager else { return }
             let full = NSRange(location: 0, length: storage.length)
             storage.beginEditing()
-            storage.addAttribute(.foregroundColor, value: textColor, range: full)
             storage.addAttribute(.font, value: defaultFont, range: full)
             storage.removeAttribute(.strikethroughStyle, range: full)
+
+            var colorPos = 0
+            while colorPos < storage.length {
+                var effectiveRange = NSRange()
+                let idx = storage.attribute(chalkColorKey, at: colorPos, effectiveRange: &effectiveRange) as? Int ?? 0
+                let color = chalkColors[min(idx, chalkColors.count - 1)]
+                storage.addAttribute(.foregroundColor, value: color, range: effectiveRange)
+                colorPos = NSMaxRange(effectiveRange)
+            }
 
             let ns = storage.string as NSString
             let len = ns.length
@@ -532,6 +683,82 @@ private struct NativeTextView: NSViewRepresentable {
                                      value: NSUnderlineStyle.single.rawValue,
                                      range: r)
                 storage.addAttribute(.foregroundColor, value: dimTextColor, range: r)
+            }
+
+            // Paragraph styling for list lines + checked checkbox styling
+            storage.addAttribute(.paragraphStyle, value: NSParagraphStyle.default, range: full)
+
+            var linePos = 0
+            while linePos < len {
+                let lineRange = ns.lineRange(for: NSRange(location: linePos, length: 0))
+
+                var depth = 0
+                var contentIdx = lineRange.location
+                while contentIdx < NSMaxRange(lineRange) {
+                    let c = ns.character(at: contentIdx)
+                    if c == 0x09 { depth += 1; contentIdx += 1 }
+                    else if c == 0x20 { contentIdx += 1 }
+                    else { break }
+                }
+
+                let remaining = NSMaxRange(lineRange) - contentIdx
+                var isList = false
+                var isChecked = false
+                var markerEnd = contentIdx
+
+                if remaining >= 2 {
+                    let marker = ns.substring(with: NSRange(location: contentIdx, length: 2))
+                    if marker == "• " || marker == "- " {
+                        isList = true
+                        markerEnd = contentIdx + 2
+                    } else if marker == "○ " {
+                        isList = true
+                        markerEnd = contentIdx + 2
+                    } else if marker == "● " {
+                        isList = true
+                        isChecked = true
+                        markerEnd = contentIdx + 2
+                    }
+                }
+
+                if !isList {
+                    var j = contentIdx
+                    while j < NSMaxRange(lineRange), j < len, isAsciiDigit(ns.character(at: j)) { j += 1 }
+                    if j > contentIdx, j + 2 <= NSMaxRange(lineRange),
+                       ns.substring(with: NSRange(location: j, length: 2)) == ". " {
+                        isList = true
+                        markerEnd = j + 2
+                    }
+                }
+
+                if isList {
+                    let para = NSMutableParagraphStyle()
+                    para.defaultTabInterval = 28.0
+                    para.headIndent = CGFloat(depth) * 28.0 + 20.0
+                    storage.addAttribute(.paragraphStyle, value: para, range: lineRange)
+
+                    if isChecked {
+                        var styledEnd = NSMaxRange(lineRange)
+                        if styledEnd > 0, styledEnd <= len, ns.character(at: styledEnd - 1) == 0x0A {
+                            styledEnd -= 1
+                        }
+                        let dimLen = styledEnd - contentIdx
+                        if dimLen > 0 {
+                            storage.addAttribute(.foregroundColor, value: dimTextColor,
+                                                 range: NSRange(location: contentIdx, length: dimLen))
+                        }
+                        let textLen = styledEnd - markerEnd
+                        if textLen > 0 {
+                            storage.addAttribute(.strikethroughStyle,
+                                                 value: NSUnderlineStyle.single.rawValue,
+                                                 range: NSRange(location: markerEnd, length: textLen))
+                        }
+                    }
+                }
+
+                let next = NSMaxRange(lineRange)
+                if next <= linePos { break }
+                linePos = next
             }
 
             storage.endEditing()

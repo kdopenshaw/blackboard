@@ -189,6 +189,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: "Toggle", action: #selector(toggleFromMenu), keyEquivalent: "").target = self
         menu.addItem(.separator())
+
+        let header = menu.addItem(withTitle: "Shortcuts", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+
+        let shortcuts: [(String, String, NSEvent.ModifierFlags)] = [
+            ("Bullet List", "7", [.command, .shift]),
+            ("Checklist", "l", [.command, .shift]),
+            ("Toggle Checkbox", "u", [.command, .shift]),
+            ("Strikethrough", "s", [.control]),
+            ("White", "1", [.control]),
+            ("Blue", "2", [.control]),
+            ("Yellow", "3", [.control]),
+            ("Pink", "4", [.control]),
+            ("New Tab", "t", [.command]),
+            ("Close Tab", "w", [.command]),
+        ]
+        for (title, key, mods) in shortcuts {
+            let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: key)
+            item.keyEquivalentModifierMask = mods
+            item.isEnabled = false
+        }
+
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
     }
