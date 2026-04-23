@@ -5,8 +5,14 @@ struct BlackboardView: View {
     @ObservedObject private var store = TabStore.shared
 
     var body: some View {
-        NativeTextView(tabID: store.activeID)
-            .background(Color.clear)
+        Group {
+            if store.activeTabKind == .canvas {
+                NativeCanvasView(tabID: store.activeID)
+            } else {
+                NativeTextView(tabID: store.activeID)
+            }
+        }
+        .background(Color.clear)
     }
 }
 
@@ -17,7 +23,7 @@ struct TitlebarTabBar: View {
         if store.tabs.count > 1 {
             HStack(spacing: 5) {
                 ForEach(store.tabs) { tab in
-                    TabIcon(isActive: tab.id == store.activeID)
+                    TabIcon(isActive: tab.id == store.activeID, isCanvas: tab.kind == .canvas)
                         .contentShape(Rectangle())
                         .onTapGesture { store.selectTab(id: tab.id) }
                 }
@@ -31,9 +37,23 @@ struct TitlebarTabBar: View {
 // MARK: - Tab store
 
 final class TabStore: ObservableObject {
+    enum TabKind: String, Codable { case text, canvas }
+
     struct Tab: Codable, Identifiable, Equatable {
         let id: UUID
         var name: String
+        var kind: TabKind
+
+        init(id: UUID, name: String, kind: TabKind = .text) {
+            self.id = id; self.name = name; self.kind = kind
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(UUID.self, forKey: .id)
+            name = try c.decode(String.self, forKey: .name)
+            kind = try c.decodeIfPresent(TabKind.self, forKey: .kind) ?? .text
+        }
     }
 
     private struct Metadata: Codable {
@@ -72,6 +92,14 @@ final class TabStore: ObservableObject {
         baseDir.appendingPathComponent("\(id.uuidString).colors.json")
     }
 
+    static func strokesURL(for id: UUID) -> URL {
+        baseDir.appendingPathComponent("\(id.uuidString).strokes.json")
+    }
+
+    var activeTabKind: TabKind {
+        tabs.first { $0.id == activeID }?.kind ?? .text
+    }
+
     private func load() {
         if let data = try? Data(contentsOf: Self.metadataURL),
            let meta = try? JSONDecoder().decode(Metadata.self, from: data),
@@ -105,6 +133,10 @@ final class TabStore: ObservableObject {
             let stem = url.lastPathComponent.replacingOccurrences(of: ".colors.json", with: "")
             if !tabIDs.contains(stem) { try? fm.removeItem(at: url) }
         }
+        for url in entries where url.lastPathComponent.hasSuffix(".strokes.json") {
+            let stem = url.lastPathComponent.replacingOccurrences(of: ".strokes.json", with: "")
+            if !tabIDs.contains(stem) { try? fm.removeItem(at: url) }
+        }
     }
 
     private func persist() {
@@ -121,11 +153,19 @@ final class TabStore: ObservableObject {
         persist()
     }
 
+    func newCanvasTab() {
+        let tab = Tab(id: UUID(), name: "canvas \(tabs.count + 1)", kind: .canvas)
+        tabs.append(tab)
+        activeID = tab.id
+        persist()
+    }
+
     func closeActiveTab() {
         guard let idx = tabs.firstIndex(where: { $0.id == activeID }) else { return }
         let removed = tabs.remove(at: idx)
         try? FileManager.default.removeItem(at: Self.fileURL(for: removed.id))
         try? FileManager.default.removeItem(at: Self.colorsURL(for: removed.id))
+        try? FileManager.default.removeItem(at: Self.strokesURL(for: removed.id))
 
         if tabs.isEmpty {
             let tab = Tab(id: UUID(), name: "tab 1")
@@ -153,14 +193,23 @@ final class TabStore: ObservableObject {
 
 private struct TabIcon: View {
     let isActive: Bool
+    var isCanvas = false
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 2.5, style: .continuous)
         Group {
-            if isActive {
-                shape.fill(Color.white.opacity(0.28))
+            if isCanvas {
+                if isActive {
+                    Circle().fill(Color.white.opacity(0.28))
+                } else {
+                    Circle().stroke(Color.white.opacity(0.22), lineWidth: 1)
+                }
             } else {
-                shape.stroke(Color.white.opacity(0.22), lineWidth: 1)
+                let shape = RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                if isActive {
+                    shape.fill(Color.white.opacity(0.28))
+                } else {
+                    shape.stroke(Color.white.opacity(0.22), lineWidth: 1)
+                }
             }
         }
         .frame(width: 14, height: 11)
@@ -182,6 +231,11 @@ private let chalkColors: [NSColor] = [
     NSColor(red: 0.95, green: 0.88, blue: 0.58, alpha: 1.0),
     NSColor(red: 0.95, green: 0.65, blue: 0.70, alpha: 1.0),
 ]
+
+struct Stroke: Codable {
+    var points: [CGPoint]
+    var colorIndex: Int
+}
 
 struct NativeTextView: NSViewRepresentable {
     let tabID: UUID
@@ -849,5 +903,254 @@ final class HiddenGlyphLayoutDelegate: NSObject, NSLayoutManagerDelegate {
                                     forGlyphRange: glyphRange)
         }
         return glyphRange.length
+    }
+}
+
+// MARK: - Canvas view
+
+final class CanvasView: NSView {
+    var strokes: [Stroke] = []
+    var activeColorIndex = 0
+    var onStrokesChanged: (() -> Void)?
+
+    private var currentStroke: Stroke?
+    private var isErasing = false
+    private var cursorPosition: CGPoint = .zero
+    private var showCursor = false
+    private let strokeWidth: CGFloat = 2.5
+    private let penRadius: CGFloat = 4.0
+    private let eraserRadius: CGFloat = 10.0
+
+    private static let invisibleCursor: NSCursor = {
+        let img = NSImage(size: NSSize(width: 1, height: 1))
+        return NSCursor(image: img, hotSpot: .zero)
+    }()
+
+    override var acceptsFirstResponder: Bool { true }
+    override func becomeFirstResponder() -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.makeFirstResponder(self)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(
+            rect: bounds,
+            options: [.activeInKeyWindow, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
+            owner: self
+        ))
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: Self.invisibleCursor)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        showCursor = true
+        Self.invisibleCursor.set()
+        needsDisplay = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        showCursor = false
+        NSCursor.arrow.set()
+        needsDisplay = true
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        cursorPosition = convert(event.locationInWindow, from: nil)
+        needsDisplay = true
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let point = convert(event.locationInWindow, from: nil)
+        cursorPosition = point
+
+        if isErasing {
+            eraseStrokesNear(point)
+        } else {
+            currentStroke = Stroke(points: [point], colorIndex: activeColorIndex)
+        }
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        cursorPosition = point
+
+        if isErasing {
+            eraseStrokesNear(point)
+        } else {
+            currentStroke?.points.append(point)
+        }
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if !isErasing, let stroke = currentStroke, stroke.points.count >= 2 {
+            strokes.append(stroke)
+        }
+        currentStroke = nil
+        onStrokesChanged?()
+        needsDisplay = true
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        isErasing = event.modifierFlags.contains(.shift)
+        needsDisplay = true
+    }
+
+    // MARK: - Drawing
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        for stroke in strokes { drawStroke(stroke) }
+        if let current = currentStroke { drawStroke(current) }
+        if showCursor { drawCursor() }
+    }
+
+    private func drawStroke(_ stroke: Stroke) {
+        guard stroke.points.count >= 2 else { return }
+        chalkColors[min(stroke.colorIndex, chalkColors.count - 1)].setStroke()
+
+        let pts = stroke.points
+        let path = NSBezierPath()
+        path.lineWidth = strokeWidth
+        path.lineCapStyle = .round
+        path.lineJoinStyle = .round
+
+        path.move(to: pts[0])
+        if pts.count == 2 {
+            path.line(to: pts[1])
+        } else {
+            var mid = CGPoint(x: (pts[0].x + pts[1].x) / 2,
+                              y: (pts[0].y + pts[1].y) / 2)
+            path.line(to: mid)
+            for i in 1..<pts.count - 1 {
+                let next = CGPoint(x: (pts[i].x + pts[i + 1].x) / 2,
+                                   y: (pts[i].y + pts[i + 1].y) / 2)
+                path.curve(to: next, controlPoint1: pts[i], controlPoint2: pts[i])
+                mid = next
+            }
+            path.line(to: pts.last!)
+        }
+        path.stroke()
+    }
+
+    private func drawCursor() {
+        let radius = isErasing ? eraserRadius : penRadius
+        let color = isErasing
+            ? NSColor.white.withAlphaComponent(0.5)
+            : chalkColors[min(activeColorIndex, chalkColors.count - 1)]
+        color.setStroke()
+
+        let rect = NSRect(x: cursorPosition.x - radius, y: cursorPosition.y - radius,
+                          width: radius * 2, height: radius * 2)
+        let circle = NSBezierPath(ovalIn: rect)
+        circle.lineWidth = 1.5
+        circle.stroke()
+    }
+
+    private func eraseStrokesNear(_ point: CGPoint) {
+        let threshold: CGFloat = 12.0
+        let before = strokes.count
+        strokes.removeAll { stroke in
+            stroke.points.contains { p in
+                hypot(p.x - point.x, p.y - point.y) < threshold
+            }
+        }
+        if strokes.count != before { onStrokesChanged?() }
+    }
+}
+
+// MARK: - Canvas NSViewRepresentable
+
+struct NativeCanvasView: NSViewRepresentable {
+    let tabID: UUID
+
+    func makeCoordinator() -> CanvasCoordinator { CanvasCoordinator() }
+
+    func makeNSView(context: Context) -> CanvasView {
+        let canvas = CanvasView(frame: .zero)
+        canvas.autoresizingMask = [.width, .height]
+        context.coordinator.canvasView = canvas
+        context.coordinator.currentTabID = tabID
+        context.coordinator.loadStrokes(into: canvas)
+        context.coordinator.installKeyMonitor()
+
+        let coordinator = context.coordinator
+        canvas.onStrokesChanged = { [weak coordinator] in
+            coordinator?.saveStrokes()
+        }
+        return canvas
+    }
+
+    func updateNSView(_ nsView: CanvasView, context: Context) {
+        if context.coordinator.currentTabID != tabID {
+            context.coordinator.saveStrokes()
+            context.coordinator.currentTabID = tabID
+            context.coordinator.loadStrokes(into: nsView)
+        }
+    }
+
+    final class CanvasCoordinator {
+        weak var canvasView: CanvasView?
+        var currentTabID: UUID?
+        private var monitor: Any?
+
+        deinit {
+            if let m = monitor { NSEvent.removeMonitor(m) }
+        }
+
+        func loadStrokes(into canvas: CanvasView) {
+            guard let id = currentTabID else { return }
+            let url = TabStore.strokesURL(for: id)
+            if let data = try? Data(contentsOf: url),
+               let strokes = try? JSONDecoder().decode([Stroke].self, from: data) {
+                canvas.strokes = strokes
+            } else {
+                canvas.strokes = []
+            }
+            canvas.needsDisplay = true
+        }
+
+        func saveStrokes() {
+            guard let id = currentTabID, let canvas = canvasView else { return }
+            let url = TabStore.strokesURL(for: id)
+            if canvas.strokes.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else if let data = try? JSONEncoder().encode(canvas.strokes) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+
+        func installKeyMonitor() {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self = self, let canvas = self.canvasView,
+                      canvas.window?.firstResponder === canvas else { return event }
+                let flags = event.modifierFlags.intersection([.command, .control, .option, .shift])
+                let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+                if flags == .control, let n = Int(key), (1...4).contains(n) {
+                    canvas.activeColorIndex = n - 1
+                    canvas.needsDisplay = true
+                    return nil
+                }
+                if flags == .command, key == "z" {
+                    if !canvas.strokes.isEmpty {
+                        canvas.strokes.removeLast()
+                        canvas.needsDisplay = true
+                        self.saveStrokes()
+                    }
+                    return nil
+                }
+                return event
+            }
+        }
     }
 }

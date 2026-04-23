@@ -53,6 +53,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let fileMenu = NSMenu(title: "File")
         let newTabItem = fileMenu.addItem(withTitle: "New Tab", action: #selector(newTab), keyEquivalent: "t")
         newTabItem.target = self
+        let newCanvasItem = fileMenu.addItem(withTitle: "New Canvas Tab", action: #selector(newCanvasTab), keyEquivalent: "t")
+        newCanvasItem.keyEquivalentModifierMask = [.command, .shift]
+        newCanvasItem.target = self
         let closeTabItem = fileMenu.addItem(withTitle: "Close Tab", action: #selector(closeTab), keyEquivalent: "w")
         closeTabItem.target = self
         fileMenuItem.submenu = fileMenu
@@ -203,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ("Yellow", "⌃3"),
             ("Pink", "⌃4"),
             ("New Tab", "⌘T"),
+            ("New Canvas Tab", "⌘⇧T"),
             ("Close Tab", "⌘W"),
         ]
         for (title, hint) in shortcuts {
@@ -218,12 +222,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleFromMenu() { toggleWindow() }
 
     @objc private func newTab() { TabStore.shared.newTab() }
+    @objc private func newCanvasTab() { TabStore.shared.newCanvasTab() }
 
     @objc private func closeTab() {
         let store = TabStore.shared
-        let url = TabStore.fileURL(for: store.activeID)
-        let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-        if !content.isEmpty {
+        let tab = store.tabs.first { $0.id == store.activeID }
+        let hasContent: Bool
+        if tab?.kind == .canvas {
+            let url = TabStore.strokesURL(for: store.activeID)
+            hasContent = ((try? Data(contentsOf: url))?.count ?? 0) > 2
+        } else {
+            let url = TabStore.fileURL(for: store.activeID)
+            hasContent = !((try? String(contentsOf: url, encoding: .utf8)) ?? "").isEmpty
+        }
+        if hasContent {
             let alert = NSAlert()
             alert.messageText = "Close this tab?"
             alert.informativeText = "The tab's content will be deleted."
