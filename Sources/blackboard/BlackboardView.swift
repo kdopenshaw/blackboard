@@ -68,6 +68,10 @@ final class TabStore: ObservableObject {
         baseDir.appendingPathComponent("\(id.uuidString).txt")
     }
 
+    static func colorsURL(for id: UUID) -> URL {
+        baseDir.appendingPathComponent("\(id.uuidString).colors.json")
+    }
+
     private func load() {
         if let data = try? Data(contentsOf: Self.metadataURL),
            let meta = try? JSONDecoder().decode(Metadata.self, from: data),
@@ -89,12 +93,17 @@ final class TabStore: ObservableObject {
 
     private func pruneEmptyFiles() {
         let fm = FileManager.default
+        let tabIDs = Set(tabs.map { $0.id.uuidString })
         guard let entries = try? fm.contentsOfDirectory(at: Self.baseDir,
                                                         includingPropertiesForKeys: [.fileSizeKey],
                                                         options: [.skipsHiddenFiles]) else { return }
         for url in entries where url.pathExtension == "txt" {
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             if size == 0 { try? fm.removeItem(at: url) }
+        }
+        for url in entries where url.lastPathComponent.hasSuffix(".colors.json") {
+            let stem = url.lastPathComponent.replacingOccurrences(of: ".colors.json", with: "")
+            if !tabIDs.contains(stem) { try? fm.removeItem(at: url) }
         }
     }
 
@@ -116,6 +125,7 @@ final class TabStore: ObservableObject {
         guard let idx = tabs.firstIndex(where: { $0.id == activeID }) else { return }
         let removed = tabs.remove(at: idx)
         try? FileManager.default.removeItem(at: Self.fileURL(for: removed.id))
+        try? FileManager.default.removeItem(at: Self.colorsURL(for: removed.id))
 
         if tabs.isEmpty {
             let tab = Tab(id: UUID(), name: "tab 1")
@@ -251,13 +261,10 @@ struct NativeTextView: NSViewRepresentable {
             if let m = clickMonitor { NSEvent.removeMonitor(m) }
         }
 
-        private func fileURL() -> URL? {
-            guard let id = currentTabID else { return nil }
-            return TabStore.fileURL(for: id)
-        }
 
         func loadContent(into tv: NSTextView) {
-            guard let url = fileURL() else { return }
+            guard let id = currentTabID else { return }
+            let url = TabStore.fileURL(for: id)
             isApplyingAttributes = true
             let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
             tv.string = content
@@ -266,18 +273,57 @@ struct NativeTextView: NSViewRepresentable {
                 storage.addAttribute(.foregroundColor, value: textColor, range: range)
                 storage.addAttribute(.font, value: defaultFont, range: range)
                 storage.addAttribute(chalkColorKey, value: 0, range: range)
+                loadColors(into: storage, from: TabStore.colorsURL(for: id))
             }
             tv.undoManager?.removeAllActions()
             applyInlineFormatting(tv)
             isApplyingAttributes = false
         }
 
+        private func loadColors(into storage: NSTextStorage, from url: URL) {
+            guard let data = try? Data(contentsOf: url),
+                  let runs = try? JSONSerialization.jsonObject(with: data) as? [[String: Int]]
+            else { return }
+            for run in runs {
+                guard let loc = run["l"], let len = run["n"], let color = run["c"],
+                      loc >= 0, len > 0, loc + len <= storage.length
+                else { continue }
+                storage.addAttribute(chalkColorKey, value: color, range: NSRange(location: loc, length: len))
+            }
+        }
+
         func saveContent(from tv: NSTextView) {
-            guard let url = fileURL() else { return }
+            guard let id = currentTabID else { return }
+            let url = TabStore.fileURL(for: id)
+            let colorsURL = TabStore.colorsURL(for: id)
             if tv.string.isEmpty {
                 try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.removeItem(at: colorsURL)
             } else {
                 try? tv.string.write(to: url, atomically: true, encoding: .utf8)
+                saveColors(from: tv, to: colorsURL)
+            }
+        }
+
+        private func saveColors(from tv: NSTextView, to url: URL) {
+            guard let storage = tv.textStorage, storage.length > 0 else {
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            var runs: [[String: Int]] = []
+            var pos = 0
+            while pos < storage.length {
+                var range = NSRange()
+                let idx = storage.attribute(chalkColorKey, at: pos, effectiveRange: &range) as? Int ?? 0
+                if idx != 0 {
+                    runs.append(["l": range.location, "n": range.length, "c": idx])
+                }
+                pos = NSMaxRange(range)
+            }
+            if runs.isEmpty {
+                try? FileManager.default.removeItem(at: url)
+            } else if let data = try? JSONSerialization.data(withJSONObject: runs) {
+                try? data.write(to: url, options: .atomic)
             }
         }
 
@@ -299,6 +345,16 @@ struct NativeTextView: NSViewRepresentable {
                     attrs[chalkColorKey] = n - 1
                     tv.typingAttributes = attrs
                     tv.insertionPointColor = chalkColors[n - 1]
+                    let sel = tv.selectedRange()
+                    if sel.length > 0, let storage = tv.textStorage {
+                        storage.beginEditing()
+                        storage.addAttribute(chalkColorKey, value: n - 1, range: sel)
+                        storage.endEditing()
+                        self.isApplyingAttributes = true
+                        self.applyInlineFormatting(tv)
+                        self.isApplyingAttributes = false
+                        self.saveContent(from: tv)
+                    }
                     return nil
                 }
                 if flags == [.command, .shift] {
