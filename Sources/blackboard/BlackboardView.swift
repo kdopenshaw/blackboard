@@ -81,11 +81,12 @@ final class TabStore: ObservableObject {
 
     @Published private(set) var tabs: [Tab] = []
     @Published private(set) var activeID: UUID = UUID()
+    @Published var showMosaic = false
 
     private init() { load() }
 
     static func fileURL(for id: UUID) -> URL {
-        baseDir.appendingPathComponent("\(id.uuidString).txt")
+        baseDir.appendingPathComponent("\(id.uuidString).md")
     }
 
     static func colorsURL(for id: UUID) -> URL {
@@ -106,6 +107,7 @@ final class TabStore: ObservableObject {
            !meta.tabs.isEmpty {
             tabs = meta.tabs
             activeID = meta.tabs.contains { $0.id == meta.activeID } ? meta.activeID : meta.tabs[0].id
+            migrateToMarkdown()
             pruneEmptyFiles()
             return
         }
@@ -119,13 +121,24 @@ final class TabStore: ObservableObject {
         persist()
     }
 
+    private func migrateToMarkdown() {
+        let fm = FileManager.default
+        for tab in tabs where tab.kind == .text {
+            let old = Self.baseDir.appendingPathComponent("\(tab.id.uuidString).txt")
+            let new = Self.fileURL(for: tab.id)
+            if fm.fileExists(atPath: old.path), !fm.fileExists(atPath: new.path) {
+                try? fm.moveItem(at: old, to: new)
+            }
+        }
+    }
+
     private func pruneEmptyFiles() {
         let fm = FileManager.default
         let tabIDs = Set(tabs.map { $0.id.uuidString })
         guard let entries = try? fm.contentsOfDirectory(at: Self.baseDir,
                                                         includingPropertiesForKeys: [.fileSizeKey],
                                                         options: [.skipsHiddenFiles]) else { return }
-        for url in entries where url.pathExtension == "txt" {
+        for url in entries where url.pathExtension == "md" {
             let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
             if size == 0 { try? fm.removeItem(at: url) }
         }
@@ -216,6 +229,149 @@ private struct TabIcon: View {
     }
 }
 
+// MARK: - Mosaic view
+
+struct MosaicView: View {
+    @ObservedObject private var store = TabStore.shared
+
+    private let columns = [
+        GridItem(.adaptive(minimum: 240, maximum: 360), spacing: 24)
+    ]
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: columns, spacing: 24) {
+                ForEach(store.tabs) { tab in
+                    MosaicCard(tab: tab)
+                        .onTapGesture {
+                            store.selectTab(id: tab.id)
+                            store.showMosaic = false
+                        }
+                }
+            }
+            .padding(48)
+        }
+        .background(Color.clear)
+    }
+}
+
+private struct MosaicCard: View {
+    let tab: TabStore.Tab
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(tab.name)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(.white.opacity(0.85))
+
+            if tab.kind == .canvas {
+                CanvasPreview(tabID: tab.id)
+                    .frame(height: 140)
+                    .clipped()
+            } else {
+                Text(Self.textPreview(for: tab.id))
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.white.opacity(0.55))
+                    .lineLimit(14)
+                    .multilineTextAlignment(.leading)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: 280, alignment: .topLeading)
+        .padding(18)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .contentShape(Rectangle())
+        .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
+    }
+
+    static func textPreview(for id: UUID) -> String {
+        let url = TabStore.fileURL(for: id)
+        let raw = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let cleaned = raw
+            .replacingOccurrences(of: "- [x] ", with: "[x] ")
+            .replacingOccurrences(of: "- [ ] ", with: "[ ] ")
+            .replacingOccurrences(of: "### ", with: "")
+            .replacingOccurrences(of: "## ", with: "")
+            .replacingOccurrences(of: "# ", with: "")
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "~~", with: "")
+            .replacingOccurrences(of: "> ", with: "")
+        return String(cleaned.prefix(500))
+    }
+}
+
+struct CanvasPreview: NSViewRepresentable {
+    let tabID: UUID
+
+    func makeNSView(context: Context) -> CanvasPreviewNSView {
+        let view = CanvasPreviewNSView()
+        view.loadStrokes(for: tabID)
+        return view
+    }
+
+    func updateNSView(_ nsView: CanvasPreviewNSView, context: Context) {
+        nsView.loadStrokes(for: tabID)
+    }
+}
+
+final class CanvasPreviewNSView: NSView {
+    private var strokes: [Stroke] = []
+
+    func loadStrokes(for id: UUID) {
+        let url = TabStore.strokesURL(for: id)
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode([Stroke].self, from: data) {
+            strokes = decoded
+        } else {
+            strokes = []
+        }
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard !strokes.isEmpty else { return }
+
+        let allPoints = strokes.flatMap { $0.points }
+        guard !allPoints.isEmpty else { return }
+        let minX = allPoints.map(\.x).min()!
+        let minY = allPoints.map(\.y).min()!
+        let maxX = allPoints.map(\.x).max()!
+        let maxY = allPoints.map(\.y).max()!
+        let contentW = maxX - minX
+        let contentH = maxY - minY
+        guard contentW > 0, contentH > 0 else { return }
+
+        let inset: CGFloat = 8
+        let availW = bounds.width - inset * 2
+        let availH = bounds.height - inset * 2
+        let scale = min(availW / contentW, availH / contentH, 1.0)
+        let offsetX = inset + (availW - contentW * scale) / 2 - minX * scale
+        let offsetY = inset + (availH - contentH * scale) / 2 - minY * scale
+
+        NSGraphicsContext.saveGraphicsState()
+        let transform = NSAffineTransform()
+        transform.translateX(by: offsetX, yBy: offsetY)
+        transform.scaleX(by: scale, yBy: scale)
+        transform.concat()
+
+        for stroke in strokes {
+            guard stroke.points.count >= 2 else { continue }
+            chalkColors[min(stroke.colorIndex, chalkColors.count - 1)].setStroke()
+            let path = NSBezierPath()
+            path.lineWidth = 2.5
+            path.lineCapStyle = .round
+            path.lineJoinStyle = .round
+            path.move(to: stroke.points[0])
+            for i in 1..<stroke.points.count {
+                path.line(to: stroke.points[i])
+            }
+            path.stroke()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
 // MARK: - Text view
 
 private let textColor = NSColor(white: 0.9, alpha: 1.0)
@@ -223,9 +379,19 @@ private let dimTextColor = NSColor(white: 0.62, alpha: 1.0)
 private let codeTextColor = NSColor(white: 0.75, alpha: 1.0)
 private let defaultFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
 private let monoFont = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+private let boldFont = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
+private let italicFont: NSFont = {
+    NSFontManager.shared.convert(NSFont.systemFont(ofSize: NSFont.systemFontSize), toHaveTrait: .italicFontMask)
+}()
+private let commentTextColor = NSColor(white: 0.5, alpha: 1.0)
+private let headingFonts: [NSFont] = [
+    NSFont.boldSystemFont(ofSize: 24),
+    NSFont.boldSystemFont(ofSize: 20),
+    NSFont.boldSystemFont(ofSize: 17),
+]
 
 private let chalkColorKey = NSAttributedString.Key("chalkColor")
-private let chalkColors: [NSColor] = [
+let chalkColors: [NSColor] = [
     NSColor(white: 0.9, alpha: 1.0),
     NSColor(red: 0.60, green: 0.78, blue: 0.95, alpha: 1.0),
     NSColor(red: 0.95, green: 0.88, blue: 0.58, alpha: 1.0),
@@ -320,8 +486,8 @@ struct NativeTextView: NSViewRepresentable {
             guard let id = currentTabID else { return }
             let url = TabStore.fileURL(for: id)
             isApplyingAttributes = true
-            let content = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
-            tv.string = content
+            let raw = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+            tv.string = Self.markdownToEditor(raw)
             if let storage = tv.textStorage {
                 let range = NSRange(location: 0, length: storage.length)
                 storage.addAttribute(.foregroundColor, value: textColor, range: range)
@@ -354,7 +520,8 @@ struct NativeTextView: NSViewRepresentable {
                 try? FileManager.default.removeItem(at: url)
                 try? FileManager.default.removeItem(at: colorsURL)
             } else {
-                try? tv.string.write(to: url, atomically: true, encoding: .utf8)
+                let markdown = Self.editorToMarkdown(tv.string)
+                try? markdown.write(to: url, atomically: true, encoding: .utf8)
                 saveColors(from: tv, to: colorsURL)
             }
         }
@@ -381,6 +548,32 @@ struct NativeTextView: NSViewRepresentable {
             }
         }
 
+        static func markdownToEditor(_ text: String) -> String {
+            text.components(separatedBy: "\n").map { line in
+                let indent = line.prefix(while: { $0 == " " || $0 == "\t" })
+                let rest = line.dropFirst(indent.count)
+                if rest.hasPrefix("- [x] ") {
+                    return String(indent) + "● " + String(rest.dropFirst(6))
+                } else if rest.hasPrefix("- [ ] ") {
+                    return String(indent) + "○ " + String(rest.dropFirst(6))
+                }
+                return line
+            }.joined(separator: "\n")
+        }
+
+        static func editorToMarkdown(_ text: String) -> String {
+            text.components(separatedBy: "\n").map { line in
+                let indent = line.prefix(while: { $0 == " " || $0 == "\t" })
+                let rest = line.dropFirst(indent.count)
+                if rest.hasPrefix("● ") {
+                    return String(indent) + "- [x] " + String(rest.dropFirst(2))
+                } else if rest.hasPrefix("○ ") {
+                    return String(indent) + "- [ ] " + String(rest.dropFirst(2))
+                }
+                return line
+            }.joined(separator: "\n")
+        }
+
         func installKeyMonitor() {
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard let self = self else { return event }
@@ -390,6 +583,14 @@ struct NativeTextView: NSViewRepresentable {
 
                 if flags == .control, key == "s" {
                     self.toggleStrikethrough(on: tv)
+                    return nil
+                }
+                if flags == .control, key == "b" {
+                    self.toggleInlineWrap("**", on: tv)
+                    return nil
+                }
+                if flags == .control, key == "i" {
+                    self.toggleInlineWrap("*", on: tv)
                     return nil
                 }
                 if flags == .control, let n = Int(key), (1...4).contains(n) {
@@ -413,7 +614,7 @@ struct NativeTextView: NSViewRepresentable {
                 }
                 if flags == [.command, .shift] {
                     if event.keyCode == 26 { // kVK_ANSI_7
-                        self.insertOrRemoveLineMarker("• ", on: tv)
+                        self.insertOrRemoveLineMarker("- ", on: tv)
                         return nil
                     }
                     if key == "l" {
@@ -481,11 +682,11 @@ struct NativeTextView: NSViewRepresentable {
             let lineStart = s.lineRange(for: NSRange(location: loc, length: 0)).location
 
             let prevChar = s.substring(with: NSRange(location: loc - 1, length: 1))
-            if prevChar == "*" || prevChar == "-" {
+            if prevChar == "*" {
                 let before = s.substring(with: NSRange(location: lineStart,
                                                        length: (loc - 1) - lineStart))
                 if before.allSatisfy({ $0 == " " || $0 == "\t" }) {
-                    textView.insertText("• ", replacementRange: NSRange(location: loc - 1, length: 1))
+                    textView.insertText("- ", replacementRange: NSRange(location: loc - 1, length: 1))
                     return false
                 }
             }
@@ -540,7 +741,7 @@ struct NativeTextView: NSViewRepresentable {
                 let first2 = s.substring(with: NSRange(location: indentEnd, length: 2))
                 if first2 == "• " || first2 == "- " || first2 == "* " {
                     markerLen = 2
-                    nextContinuation = "\n\(indent)• "
+                    nextContinuation = "\n\(indent)- "
                 } else if first2 == "○ " || first2 == "● " {
                     markerLen = 2
                     nextContinuation = "\n\(indent)○ "
@@ -639,6 +840,31 @@ struct NativeTextView: NSViewRepresentable {
             }
         }
 
+        func toggleInlineWrap(_ wrapper: String, on tv: NSTextView) {
+            let range = tv.selectedRange()
+            let s = tv.string as NSString
+            let wLen = (wrapper as NSString).length
+
+            if range.length == 0 {
+                let doubled = "\(wrapper)\(wrapper)"
+                tv.insertText(doubled, replacementRange: range)
+                tv.setSelectedRange(NSRange(location: range.location + wLen, length: 0))
+                return
+            }
+
+            let selected = s.substring(with: range)
+            if selected.hasPrefix(wrapper), selected.hasSuffix(wrapper),
+               (selected as NSString).length >= wLen * 2 {
+                let inner = String(selected.dropFirst(wLen).dropLast(wLen))
+                tv.insertText(inner, replacementRange: range)
+                tv.setSelectedRange(NSRange(location: range.location, length: (inner as NSString).length))
+            } else {
+                let wrapped = "\(wrapper)\(selected)\(wrapper)"
+                tv.insertText(wrapped, replacementRange: range)
+                tv.setSelectedRange(NSRange(location: range.location, length: (wrapped as NSString).length))
+            }
+        }
+
         func insertOrRemoveLineMarker(_ marker: String, on tv: NSTextView) {
             let sel = tv.selectedRange()
             let s = tv.string as NSString
@@ -651,7 +877,7 @@ struct NativeTextView: NSViewRepresentable {
             }
             let indent = s.substring(with: NSRange(location: lineRange.location,
                                                    length: contentIdx - lineRange.location))
-            let allMarkers = ["• ", "○ ", "● "]
+            let allMarkers = ["• ", "○ ", "● ", "- "]
 
             for existing in allMarkers {
                 let existingLen = (existing as NSString).length
@@ -716,11 +942,15 @@ struct NativeTextView: NSViewRepresentable {
 
             var codeRanges: [NSRange] = []
             var strikeRanges: [NSRange] = []
+            var boldRanges: [NSRange] = []
+            var italicRanges: [NSRange] = []
             var hiddenRanges: [NSRange] = []
 
             var tripleStart = -1
             var singleStart = -1
             var strikeStart = -1
+            var boldStart = -1
+            var italicStart = -1
             var i = 0
 
             while i < len {
@@ -762,8 +992,16 @@ struct NativeTextView: NSViewRepresentable {
                     continue
                 }
 
-                if c == 0x60, strikeStart < 0 {
+                if c == 0x60, strikeStart < 0, boldStart < 0, italicStart < 0 {
                     singleStart = i
+                    i += 1
+                    continue
+                }
+
+                if c == 0x0A {
+                    strikeStart = -1
+                    boldStart = -1
+                    italicStart = -1
                     i += 1
                     continue
                 }
@@ -781,6 +1019,32 @@ struct NativeTextView: NSViewRepresentable {
                     continue
                 }
 
+                if c == 0x2A, i + 1 < len, ns.character(at: i + 1) == 0x2A {
+                    if boldStart >= 0 {
+                        boldRanges.append(NSRange(location: boldStart, length: (i + 2) - boldStart))
+                        hiddenRanges.append(NSRange(location: boldStart, length: 2))
+                        hiddenRanges.append(NSRange(location: i, length: 2))
+                        boldStart = -1
+                    } else {
+                        boldStart = i
+                    }
+                    i += 2
+                    continue
+                }
+
+                if c == 0x2A {
+                    if italicStart >= 0 {
+                        italicRanges.append(NSRange(location: italicStart, length: (i + 1) - italicStart))
+                        hiddenRanges.append(NSRange(location: italicStart, length: 1))
+                        hiddenRanges.append(NSRange(location: i, length: 1))
+                        italicStart = -1
+                    } else if i + 1 < len, ns.character(at: i + 1) != 0x20 {
+                        italicStart = i
+                    }
+                    i += 1
+                    continue
+                }
+
                 i += 1
             }
 
@@ -794,8 +1058,13 @@ struct NativeTextView: NSViewRepresentable {
                                      range: r)
                 storage.addAttribute(.foregroundColor, value: dimTextColor, range: r)
             }
+            for r in boldRanges {
+                storage.addAttribute(.font, value: boldFont, range: r)
+            }
+            for r in italicRanges {
+                storage.addAttribute(.font, value: italicFont, range: r)
+            }
 
-            // Paragraph styling for list lines + checked checkbox styling
             storage.addAttribute(.paragraphStyle, value: NSParagraphStyle.default, range: full)
 
             var linePos = 0
@@ -812,6 +1081,47 @@ struct NativeTextView: NSViewRepresentable {
                 }
 
                 let remaining = NSMaxRange(lineRange) - contentIdx
+
+                // Headings: # , ## , ###
+                var headingLevel = 0
+                var hIdx = contentIdx
+                while hIdx < NSMaxRange(lineRange), ns.character(at: hIdx) == 0x23 {
+                    headingLevel += 1
+                    hIdx += 1
+                }
+                if headingLevel > 0, headingLevel <= 3,
+                   hIdx < NSMaxRange(lineRange), ns.character(at: hIdx) == 0x20 {
+                    var textEnd = NSMaxRange(lineRange)
+                    if textEnd > 0, textEnd <= len, ns.character(at: textEnd - 1) == 0x0A {
+                        textEnd -= 1
+                    }
+                    let textRange = NSRange(location: hIdx + 1, length: textEnd - (hIdx + 1))
+                    if textRange.length > 0 {
+                        storage.addAttribute(.font, value: headingFonts[headingLevel - 1], range: textRange)
+                    }
+                    hiddenRanges.append(NSRange(location: contentIdx, length: headingLevel + 1))
+                    linePos = NSMaxRange(lineRange)
+                    if linePos <= lineRange.location { break }
+                    continue
+                }
+
+                // Blockquote / comment: >
+                if remaining >= 2, ns.character(at: contentIdx) == 0x3E,
+                   ns.character(at: contentIdx + 1) == 0x20 {
+                    var textEnd = NSMaxRange(lineRange)
+                    if textEnd > 0, textEnd <= len, ns.character(at: textEnd - 1) == 0x0A {
+                        textEnd -= 1
+                    }
+                    if textEnd > contentIdx {
+                        storage.addAttribute(.foregroundColor, value: commentTextColor,
+                                             range: NSRange(location: contentIdx, length: textEnd - contentIdx))
+                    }
+                    hiddenRanges.append(NSRange(location: contentIdx, length: 2))
+                    linePos = NSMaxRange(lineRange)
+                    if linePos <= lineRange.location { break }
+                    continue
+                }
+
                 var isList = false
                 var isChecked = false
                 var markerEnd = contentIdx
@@ -846,6 +1156,12 @@ struct NativeTextView: NSViewRepresentable {
                     para.defaultTabInterval = 28.0
                     para.headIndent = CGFloat(depth) * 28.0 + 20.0
                     storage.addAttribute(.paragraphStyle, value: para, range: lineRange)
+
+                    let markerLen = markerEnd - contentIdx
+                    if markerLen > 0 {
+                        storage.addAttribute(.foregroundColor, value: dimTextColor,
+                                             range: NSRange(location: contentIdx, length: markerLen))
+                    }
 
                     if isChecked {
                         var styledEnd = NSMaxRange(lineRange)

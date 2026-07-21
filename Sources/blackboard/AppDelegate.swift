@@ -9,7 +9,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
 
     private var hotKeyRef: EventHotKeyRef?
+    private var hotKeyRefF5: EventHotKeyRef?
+    private var mosaicWindow: NSWindow?
     private var tabsCancellable: AnyCancellable?
+    private var mosaicCancellable: AnyCancellable?
+    private var localKeyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMainMenu()
@@ -17,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         buildStatusBar()
         registerGlobalHotKey()
         registerServices()
+        installLocalKeyMonitor()
         toggleWindow()
     }
 
@@ -197,10 +202,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         header.isEnabled = false
 
         let shortcuts: [(String, String)] = [
+            ("Bold", "⌃B"),
+            ("Italic", "⌃I"),
+            ("Strikethrough", "⌃S"),
             ("Bullet List", "⌘⇧7"),
             ("Checklist", "⌘⇧L"),
             ("Toggle Checkbox", "⌘⇧U"),
-            ("Strikethrough", "⌃S"),
             ("White", "⌃1"),
             ("Blue", "⌃2"),
             ("Yellow", "⌃3"),
@@ -280,7 +287,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     nil,
                     &hkID
                 )
-                DispatchQueue.main.async { delegate.toggleWindow() }
+                DispatchQueue.main.async {
+                    if hkID.id == 2 {
+                        delegate.toggleMosaic()
+                    } else {
+                        delegate.toggleWindow()
+                    }
+                }
                 return noErr
             },
             1,
@@ -298,5 +311,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             0,
             &hotKeyRef
         )
+
+        let mosaicKeyID = EventHotKeyID(signature: OSType(0x424B4244), id: 2)
+        RegisterEventHotKey(
+            UInt32(kVK_F5),
+            0,
+            mosaicKeyID,
+            GetApplicationEventTarget(),
+            0,
+            &hotKeyRefF5
+        )
+    }
+
+    private func installLocalKeyMonitor() {
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, TabStore.shared.showMosaic { // Escape
+                self?.dismissMosaic()
+                return nil
+            }
+            return event
+        }
+    }
+
+    func toggleMosaic() {
+        if TabStore.shared.showMosaic {
+            dismissMosaic()
+        } else {
+            showMosaicWindow()
+        }
+    }
+
+    private func showMosaicWindow() {
+        guard let screen = NSScreen.main else { return }
+        TabStore.shared.showMosaic = true
+
+        let mw = NSWindow(
+            contentRect: screen.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        mw.level = .statusBar
+        mw.isOpaque = false
+        mw.backgroundColor = .clear
+        mw.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        mw.ignoresMouseEvents = false
+
+        let blur = NSVisualEffectView(frame: screen.frame)
+        blur.blendingMode = .behindWindow
+        blur.material = .fullScreenUI
+        blur.state = .active
+        blur.autoresizingMask = [.width, .height]
+
+        let hosting = NSHostingView(rootView: MosaicView())
+        hosting.frame = screen.frame
+        hosting.autoresizingMask = [.width, .height]
+
+        blur.addSubview(hosting)
+        mw.contentView = blur
+        mw.setFrame(screen.frame, display: true)
+        mw.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        mosaicWindow = mw
+
+        mosaicCancellable = TabStore.shared.$showMosaic
+            .dropFirst()
+            .filter { !$0 }
+            .sink { [weak self] _ in self?.dismissMosaic() }
+    }
+
+    private func dismissMosaic() {
+        TabStore.shared.showMosaic = false
+        mosaicCancellable = nil
+        mosaicWindow?.orderOut(nil)
+        mosaicWindow = nil
+        if !window.isVisible {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
     }
 }
